@@ -1,6 +1,9 @@
 import math
 from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -59,6 +62,13 @@ PRICE_COLS = [
 ]
 
 FEATURE_COLS = [
+    "X_0052_Return",
+    "X_0052_Return_Lag1",
+    "X_0052_Return_Lag2",
+    "X_0052_Return_Lag3",
+    "X_0052_Return_Lag5",
+    "X_0052_Return_MA3",
+    "X_0052_Return_MA5",
     "X_0050",
     "X_SOX",
     "X_Copper",
@@ -75,44 +85,60 @@ FEATURE_COLS = [
     "X_RSAFS_Diff",
     "X_VIX_Diff",
     "X_Mom_5D",
+    "X_Mom_10D",
+    "X_Mom_20D",
+    "X_Vol_5D_Annual",
+    "X_Vol_10D_Annual",
+    "X_Vol_20D",
     "X_Vol_20D_Annual",
-    "X_MA5",
-    "X_MA10",
-    "X_MA20",
-    "X_EMA12",
-    "X_EMA26",
     "X_MACD",
+    "X_MACD_Ratio",
     "X_RSI14",
     "X_KD_K",
     "X_KD_D",
-    "X_BB_Upper",
-    "X_BB_Lower",
     "X_BB_Width",
     "X_BB_Percent",
-    "X_ATR",
+    "X_BB_Upper_Ratio",
+    "X_BB_Lower_Ratio",
+    "X_ATR_Ratio",
     "X_Volume_Change",
-    "X_Volume_MA5",
+    "X_Volume_MA5_Ratio",
     "X_High_Low",
     "X_Open_Close",
     "X_Gap",
+    "X_Close_MA5_Ratio",
+    "X_Close_MA10_Ratio",
+    "X_Close_MA20_Ratio",
+    "X_EMA12_Ratio",
+    "X_EMA26_Ratio",
+    "X_Intraday_Range",
+    "X_Overnight_Gap",
+    "X_Label_Sigma20",
     "X_DayOfWeek",
     "X_Month",
 ]
 
 # 原 notebook 的 Transformer 超參數
 TIME_STEPS = 8
-BATCH_SIZE = 32
-D_MODEL = 32
-NHEAD = 2
+BATCH_SIZE = 64
+D_MODEL = 64
+NHEAD = 4
 NUM_ENCODER_LAYERS = 1
-DIM_FEEDFORWARD = 32
-DROPOUT = 0.4
-LR = 1e-4
-WEIGHT_DECAY = 1e-4
-EPOCHS = 100
-N_CLASSES = 4
-# SEEDS = [42, 7, 21, 100, 2026]
-SEEDS = [42]
+DIM_FEEDFORWARD = 128
+DROPOUT = 0.2
+LR = 3e-4
+WEIGHT_DECAY = 1e-3
+EPOCHS = 200
+PATIENCE = 25
+MIN_DELTA = 1e-4
+GRAD_CLIP = 1.0
+VAL_SIZE = 0.15
+TEST_SIZE = 0.2
+TARGET_MODE = "direction"  # "direction" for up/down, "class4" for the original 4-class target.
+N_CLASSES = 2 if TARGET_MODE == "direction" else 4
+UP_LABELS = (1,) if TARGET_MODE == "direction" else (0, 1)
+CLASS_NAMES = ["Down", "Up"] if TARGET_MODE == "direction" else [str(i) for i in range(N_CLASSES)]
+SEEDS = [42, 7, 21]
 
 
 def load_pickle_frame(path):
@@ -248,6 +274,13 @@ def build_features():
 
     df_model = pd.DataFrame(index=data_daily.index)
     df_model["Y_0052"] = log_returns_cleaned["0052.TW"]
+    df_model["X_0052_Return"] = df_model["Y_0052"]
+    df_model["X_0052_Return_Lag1"] = df_model["Y_0052"].shift(1)
+    df_model["X_0052_Return_Lag2"] = df_model["Y_0052"].shift(2)
+    df_model["X_0052_Return_Lag3"] = df_model["Y_0052"].shift(3)
+    df_model["X_0052_Return_Lag5"] = df_model["Y_0052"].shift(5)
+    df_model["X_0052_Return_MA3"] = df_model["Y_0052"].rolling(window=3).mean()
+    df_model["X_0052_Return_MA5"] = df_model["Y_0052"].rolling(window=5).mean()
     df_model["X_0050"] = log_returns_cleaned["0050.TW"]
     df_model["X_SOX"] = log_returns_cleaned["^SOX"]
     df_model["X_Copper"] = log_returns_cleaned["HG=F"]
@@ -260,6 +293,10 @@ def build_features():
     df_model["X_QQQ"] = log_returns_cleaned["QQQ"]
     df_model["X_TWII"] = log_returns_cleaned["^TWII"]
     df_model["X_Mom_5D"] = df_model["Y_0052"].rolling(window=5).sum()
+    df_model["X_Mom_10D"] = df_model["Y_0052"].rolling(window=10).sum()
+    df_model["X_Mom_20D"] = df_model["Y_0052"].rolling(window=20).sum()
+    df_model["X_Vol_5D_Annual"] = df_model["Y_0052"].rolling(window=5).std() * np.sqrt(252)
+    df_model["X_Vol_10D_Annual"] = df_model["Y_0052"].rolling(window=10).std() * np.sqrt(252)
     df_model["X_Vol_20D"] = df_model["Y_0052"].rolling(window=20).std()
     df_model["X_Vol_20D_Annual"] = df_model["X_Vol_20D"] * np.sqrt(252)
 
@@ -275,6 +312,12 @@ def build_features():
     df_model["X_EMA12"] = close_0052.ewm(span=12, adjust=False).mean()
     df_model["X_EMA26"] = close_0052.ewm(span=26, adjust=False).mean()
     df_model["X_MACD"] = df_model["X_EMA12"] - df_model["X_EMA26"]
+    df_model["X_Close_MA5_Ratio"] = close_0052 / df_model["X_MA5"] - 1
+    df_model["X_Close_MA10_Ratio"] = close_0052 / df_model["X_MA10"] - 1
+    df_model["X_Close_MA20_Ratio"] = close_0052 / df_model["X_MA20"] - 1
+    df_model["X_EMA12_Ratio"] = close_0052 / df_model["X_EMA12"] - 1
+    df_model["X_EMA26_Ratio"] = close_0052 / df_model["X_EMA26"] - 1
+    df_model["X_MACD_Ratio"] = df_model["X_MACD"] / close_0052
 
     price_diff = close_0052.diff()
     gain = price_diff.clip(lower=0)
@@ -299,6 +342,8 @@ def build_features():
         (close_0052 - df_model["X_BB_Lower"])
         / (df_model["X_BB_Upper"] - df_model["X_BB_Lower"]).replace(0, np.nan)
     )
+    df_model["X_BB_Upper_Ratio"] = df_model["X_BB_Upper"] / close_0052 - 1
+    df_model["X_BB_Lower_Ratio"] = df_model["X_BB_Lower"] / close_0052 - 1
 
     prev_close = close_0052.shift(1)
     true_range = pd.concat(
@@ -310,12 +355,17 @@ def build_features():
         axis=1,
     ).max(axis=1)
     df_model["X_ATR"] = true_range.rolling(window=14).mean()
+    df_model["X_ATR_Ratio"] = df_model["X_ATR"] / close_0052
 
     df_model["X_Volume_Change"] = volume_0052.pct_change()
     df_model["X_Volume_MA5"] = volume_0052.rolling(window=5).mean()
+    df_model["X_Volume_MA5_Ratio"] = volume_0052 / df_model["X_Volume_MA5"] - 1
     df_model["X_High_Low"] = (high_0052 - low_0052) / close_0052
     df_model["X_Open_Close"] = (close_0052 - open_0052) / open_0052
     df_model["X_Gap"] = (open_0052 - prev_close) / prev_close
+    df_model["X_Intraday_Range"] = (high_0052 - low_0052) / open_0052
+    df_model["X_Overnight_Gap"] = open_0052 / prev_close - 1
+    df_model["X_Label_Sigma20"] = df_model["Y_0052"].rolling(window=20).std()
     df_model["X_DayOfWeek"] = data_daily.index.dayofweek
     df_model["X_Month"] = data_daily.index.month
 
@@ -410,11 +460,11 @@ class PositionalEncoding(nn.Module):
         div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)
-        pe = pe.unsqueeze(0).transpose(0, 1)
+        pe = pe.unsqueeze(0)
         self.register_buffer("pe", pe)
 
     def forward(self, x):
-        x = x + self.pe[: x.size(0), :]
+        x = x + self.pe[:, : x.size(1), :]
         return self.dropout(x)
 
 
@@ -425,10 +475,26 @@ class TemporalTransformer(nn.Module):
         self.embedding = nn.Linear(input_dim, d_model)
         self.pos_encoder = PositionalEncoding(d_model, dropout)
         encoder_layer = nn.TransformerEncoderLayer(
-            d_model, nhead, dim_feedforward, dropout, batch_first=True
+            d_model,
+            nhead,
+            dim_feedforward,
+            dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
         )
-        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_encoder_layers)
-        self.decoder = nn.Linear(d_model, N_CLASSES)
+        self.transformer_encoder = nn.TransformerEncoder(
+            encoder_layer,
+            num_encoder_layers,
+            enable_nested_tensor=False,
+        )
+        self.decoder = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model, N_CLASSES),
+        )
 
     def forward(self, src):
         src = self.embedding(src) * math.sqrt(self.d_model)
@@ -490,6 +556,196 @@ def set_seed(seed):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def make_loader(x_seq, y_seq, shuffle=False, seed=None):
+    generator = None
+    if shuffle and seed is not None:
+        generator = torch.Generator()
+        generator.manual_seed(seed)
+    return DataLoader(
+        TimeSeriesDataset(x_seq, y_seq),
+        batch_size=BATCH_SIZE,
+        shuffle=shuffle,
+        generator=generator,
+    )
+
+
+def compute_class_weights(labels):
+    counts = np.bincount(np.asarray(labels, dtype=int), minlength=N_CLASSES)
+    counts = np.maximum(counts, 1)
+    weights = counts.sum() / (N_CLASSES * counts)
+    return torch.tensor(weights, dtype=torch.float32)
+
+
+def evaluate_loss(model, loader, criterion, device):
+    model.eval()
+    total_loss = 0.0
+    total_count = 0
+    with torch.no_grad():
+        for inputs, labels in loader:
+            inputs, labels = inputs.to(device), labels.to(device).long()
+            loss = criterion(model(inputs), labels)
+            batch_size = labels.size(0)
+            total_loss += loss.item() * batch_size
+            total_count += batch_size
+    return total_loss / total_count
+
+
+def predict_probabilities(model, loader, device):
+    model.eval()
+    probabilities, actuals = [], []
+    with torch.no_grad():
+        for inputs, labels in loader:
+            logits = model(inputs.to(device))
+            probabilities.append(torch.softmax(logits, dim=1).cpu().numpy())
+            actuals.extend(labels.numpy())
+    return np.vstack(probabilities), np.array(actuals)
+
+
+def train_transformer(
+    seed,
+    x_train_seq,
+    y_train_seq,
+    x_val_seq,
+    y_val_seq,
+    class_weights,
+    device,
+):
+    set_seed(seed)
+    train_loader = make_loader(x_train_seq, y_train_seq, shuffle=True, seed=seed)
+    val_loader = make_loader(x_val_seq, y_val_seq, shuffle=False)
+
+    model = TemporalTransformer(
+        input_dim=x_train_seq.shape[2],
+        d_model=D_MODEL,
+        nhead=NHEAD,
+        num_encoder_layers=NUM_ENCODER_LAYERS,
+        dim_feedforward=DIM_FEEDFORWARD,
+        dropout=DROPOUT,
+    ).to(device)
+
+    criterion = nn.CrossEntropyLoss(weight=class_weights.to(device), label_smoothing=0.02)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="min",
+        factor=0.5,
+        patience=6,
+    )
+    train_losses, val_losses = [], []
+    best_state = None
+    best_epoch = 0
+    best_val_loss = float("inf")
+    stale_epochs = 0
+
+    print(f"\n開始訓練 Transformer，seed={seed}...")
+    for epoch in range(EPOCHS):
+        model.train()
+        running_loss = 0.0
+        running_count = 0
+        for inputs, labels in train_loader:
+            inputs, labels = inputs.to(device), labels.to(device).long()
+            optimizer.zero_grad()
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+            optimizer.step()
+            batch_size = labels.size(0)
+            running_loss += loss.item() * batch_size
+            running_count += batch_size
+
+        train_loss = running_loss / running_count
+        train_losses.append(train_loss)
+        val_loss = evaluate_loss(model, val_loader, criterion, device)
+        val_losses.append(val_loss)
+        scheduler.step(val_loss)
+
+        if val_loss < best_val_loss - MIN_DELTA:
+            best_val_loss = val_loss
+            best_epoch = epoch + 1
+            best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+            stale_epochs = 0
+        else:
+            stale_epochs += 1
+
+        if (epoch + 1) % 10 == 0 or epoch == 0:
+            print(
+                f"Seed {seed} | Epoch [{epoch + 1}/{EPOCHS}], "
+                f"Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}"
+            )
+
+        if stale_epochs >= PATIENCE:
+            print(f"Seed {seed} | Early stopping at epoch {epoch + 1}; best epoch {best_epoch}.")
+            break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    return {
+        "seed": seed,
+        "model": model,
+        "best_epoch": best_epoch,
+        "best_val_loss": best_val_loss,
+        "train_losses": train_losses,
+        "val_losses": val_losses,
+    }
+
+
+def train_transformer_fixed_epochs(
+    seed,
+    x_train_seq,
+    y_train_seq,
+    epochs,
+    class_weights,
+    device,
+):
+    set_seed(seed)
+    epochs = max(1, int(epochs))
+    train_loader = make_loader(x_train_seq, y_train_seq, shuffle=True, seed=seed)
+
+    model = TemporalTransformer(
+        input_dim=x_train_seq.shape[2],
+        d_model=D_MODEL,
+        nhead=NHEAD,
+        num_encoder_layers=NUM_ENCODER_LAYERS,
+        dim_feedforward=DIM_FEEDFORWARD,
+        dropout=DROPOUT,
+    ).to(device)
+
+    criterion = nn.CrossEntropyLoss(weight=class_weights.to(device), label_smoothing=0.02)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    train_losses = []
+
+    print(f"\n用 train+validation 重訓最終模型，seed={seed}, epochs={epochs}...")
+    for epoch in range(epochs):
+        model.train()
+        running_loss = 0.0
+        running_count = 0
+        for inputs, labels in train_loader:
+            inputs, labels = inputs.to(device), labels.to(device).long()
+            optimizer.zero_grad()
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+            optimizer.step()
+            batch_size = labels.size(0)
+            running_loss += loss.item() * batch_size
+            running_count += batch_size
+
+        train_loss = running_loss / running_count
+        train_losses.append(train_loss)
+        if (epoch + 1) % 10 == 0 or epoch == 0 or epoch + 1 == epochs:
+            print(f"Seed {seed} | Final Epoch [{epoch + 1}/{epochs}], Train Loss: {train_loss:.4f}")
+
+    return {
+        "seed": seed,
+        "model": model,
+        "epochs": epochs,
+        "train_losses": train_losses,
+    }
 
 
 def train_and_evaluate_transformer(
@@ -576,7 +832,12 @@ def train_and_evaluate_transformer(
     acc = accuracy_score(test_actuals, test_predictions)
     f1_macro = f1_score(test_actuals, test_predictions, average="macro")
     f1_weighted = f1_score(test_actuals, test_predictions, average="weighted")
-    mse, sharpe = calc_mse_and_sharpe(test_actuals, test_predictions, test_returns_seq.values)
+    mse, sharpe = calc_mse_and_sharpe(
+        test_actuals,
+        test_predictions,
+        test_returns_seq.values,
+        long_labels=UP_LABELS,
+    )
 
     metrics = {
         "Seed": seed,
@@ -605,73 +866,65 @@ def main():
 
     common_index = x_features.index.intersection(label_df.index)
     x_aligned = x_features.loc[common_index]
-    y_aligned = label_df.loc[common_index, "target_label"].astype(int)
+    y_4class_aligned = label_df.loc[common_index, "target_label"].astype(int)
+    if TARGET_MODE == "direction":
+        y_aligned = y_4class_aligned.isin([0, 1]).astype(int)
+        print("方向標籤分布 (0=跌, 1=漲):")
+        print(y_aligned.value_counts().sort_index())
+    elif TARGET_MODE == "class4":
+        y_aligned = y_4class_aligned
+    else:
+        raise ValueError("TARGET_MODE must be 'direction' or 'class4'.")
     print(f"特徵與標籤對齊後，共計 {len(x_aligned)} 筆可用資料。")
 
-    x_train, x_test, y_train, y_test = train_test_split(
-        x_aligned, y_aligned, test_size=0.2, shuffle=False
+    x_train_val, x_test, y_train_val, y_test = train_test_split(
+        x_aligned, y_aligned, test_size=TEST_SIZE, shuffle=False
+    )
+    val_fraction = VAL_SIZE / (1 - TEST_SIZE)
+    x_train, x_val, y_train, y_val = train_test_split(
+        x_train_val, y_train_val, test_size=val_fraction, shuffle=False
     )
     test_returns = y_returns.loc[x_test.index]
     test_price_series = data_daily.loc[x_test.index, "0052.TW"].copy()
 
     scaler = StandardScaler()
     x_train_scaled = scaler.fit_transform(x_train)
+    x_val_scaled = scaler.transform(x_val)
     x_test_scaled = scaler.transform(x_test)
 
     x_train_seq, y_train_seq = create_sequences(x_train_scaled, y_train.values)
+    x_val_seq, y_val_seq = create_sequences(x_val_scaled, y_val.values)
     x_test_seq, y_test_seq = create_sequences(x_test_scaled, y_test.values)
     test_returns_seq = test_returns.iloc[TIME_STEPS:]
     test_price_seq = test_price_series.iloc[TIME_STEPS:].copy()
 
-    train_loader = DataLoader(TimeSeriesDataset(x_train_seq, y_train_seq), batch_size=BATCH_SIZE, shuffle=True)
-    test_loader = DataLoader(TimeSeriesDataset(x_test_seq, y_test_seq), batch_size=BATCH_SIZE, shuffle=False)
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"使用裝置: {device}")
-    model = TemporalTransformer(
-        input_dim=x_train_seq.shape[2],
-        d_model=D_MODEL,
-        nhead=NHEAD,
-        num_encoder_layers=NUM_ENCODER_LAYERS,
-        dim_feedforward=DIM_FEEDFORWARD,
-        dropout=DROPOUT,
-    ).to(device)
+    print(
+        f"資料切分: train={len(x_train_seq)}, val={len(x_val_seq)}, test={len(x_test_seq)} "
+        f"(sequence samples)"
+    )
 
-    criterion = nn.CrossEntropyLoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
-    train_losses, val_losses = [], []
-
-    print("開始訓練 Transformer...")
-    for epoch in range(EPOCHS):
-        model.train()
-        running_loss = 0.0
-        for inputs, labels in train_loader:
-            inputs, labels = inputs.to(device), labels.to(device).long()
-            optimizer.zero_grad()
-            outputs = model(inputs)
-            loss = criterion(outputs, labels)
-            loss.backward()
-            optimizer.step()
-            running_loss += loss.item()
-
-        train_loss = running_loss / len(train_loader)
-        train_losses.append(train_loss)
-
-        model.eval()
-        val_loss = 0.0
-        with torch.no_grad():
-            for inputs, labels in test_loader:
-                inputs, labels = inputs.to(device), labels.to(device).long()
-                val_loss += criterion(model(inputs), labels).item()
-        val_loss /= len(test_loader)
-        val_losses.append(val_loss)
-
-        if (epoch + 1) % 10 == 0:
-            print(f"Epoch [{epoch + 1}/{EPOCHS}], Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}")
+    class_weights = compute_class_weights(y_train_seq)
+    test_loader = make_loader(x_test_seq, y_test_seq, shuffle=False)
+    model_runs = [
+        train_transformer(
+            seed,
+            x_train_seq,
+            y_train_seq,
+            x_val_seq,
+            y_val_seq,
+            class_weights,
+            device,
+        )
+        for seed in SEEDS
+    ]
 
     plt.figure(figsize=(10, 5))
-    plt.plot(train_losses, label="Training Loss")
-    plt.plot(val_losses, label="Validation Loss")
+    for run in model_runs:
+        epochs = range(1, len(run["train_losses"]) + 1)
+        plt.plot(epochs, run["train_losses"], alpha=0.55, label=f"Seed {run['seed']} Train")
+        plt.plot(epochs, run["val_losses"], linestyle="--", alpha=0.75, label=f"Seed {run['seed']} Val")
     plt.title("Transformer Training and Validation Loss")
     plt.xlabel("Epochs")
     plt.ylabel("Loss")
@@ -681,17 +934,37 @@ def main():
     plt.savefig(loss_path, dpi=160)
     plt.close()
 
-    model.eval()
-    test_predictions, test_actuals = [], []
-    with torch.no_grad():
-        for inputs, labels in test_loader:
-            inputs, labels = inputs.to(device), labels.to(device)
-            preds = torch.argmax(model(inputs), dim=1)
-            test_predictions.extend(preds.cpu().numpy())
-            test_actuals.extend(labels.cpu().numpy())
+    best_epoch_text = ", ".join(
+        f"seed {run['seed']}: epoch {run['best_epoch']}" for run in model_runs
+    )
+    print(f"\nValidation 選出的最佳 epoch: {best_epoch_text}")
 
-    test_predictions = np.array(test_predictions)
-    test_actuals = np.array(test_actuals)
+    final_scaler = StandardScaler()
+    x_train_val_scaled = final_scaler.fit_transform(x_train_val)
+    x_test_scaled = final_scaler.transform(x_test)
+    x_train_val_seq, y_train_val_seq = create_sequences(x_train_val_scaled, y_train_val.values)
+    x_test_seq, y_test_seq = create_sequences(x_test_scaled, y_test.values)
+    final_class_weights = compute_class_weights(y_train_val_seq)
+    test_loader = make_loader(x_test_seq, y_test_seq, shuffle=False)
+    final_model_runs = [
+        train_transformer_fixed_epochs(
+            run["seed"],
+            x_train_val_seq,
+            y_train_val_seq,
+            run["best_epoch"],
+            final_class_weights,
+            device,
+        )
+        for run in model_runs
+    ]
+
+    test_probability_runs = []
+    test_actuals = None
+    for run in final_model_runs:
+        probabilities, actuals = predict_probabilities(run["model"], test_loader, device)
+        test_probability_runs.append(probabilities)
+        test_actuals = actuals
+    test_predictions = np.mean(test_probability_runs, axis=0).argmax(axis=1)
 
     acc = accuracy_score(test_actuals, test_predictions)
     f1_macro = f1_score(test_actuals, test_predictions, average="macro")
@@ -707,11 +980,19 @@ def main():
     print(f"MSE            : {mse:.4f}")
     print(f"Sharpe         : {sharpe:.4f}")
     print("\nClassification Report:")
-    print(classification_report(test_actuals, test_predictions, digits=4, zero_division=0))
+    print(
+        classification_report(
+            test_actuals,
+            test_predictions,
+            target_names=CLASS_NAMES,
+            digits=4,
+            zero_division=0,
+        )
+    )
 
     cm = confusion_matrix(test_actuals, test_predictions)
     plt.figure(figsize=(8, 6))
-    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", xticklabels=range(N_CLASSES), yticklabels=range(N_CLASSES))
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", xticklabels=CLASS_NAMES, yticklabels=CLASS_NAMES)
     plt.title("Transformer Confusion Matrix")
     plt.xlabel("Predicted Label")
     plt.ylabel("True Label")
@@ -724,7 +1005,7 @@ def main():
     plot_actual_vs_predicted(test_actuals, test_predictions, actual_pred_path)
 
     buy_signal_path = OUTPUT_DIR / "transformer_actual_vs_buy_price.png"
-    plot_actual_vs_buy_signal(test_price_seq, test_predictions, buy_signal_path)
+    plot_actual_vs_buy_signal(test_price_seq, test_predictions, buy_signal_path, buy_labels=UP_LABELS)
 
     result_frame = pd.DataFrame(
         {
@@ -732,20 +1013,30 @@ def main():
             "Actual Price": test_price_seq.iloc[: len(test_predictions)].values,
             "Actual Label": test_actuals,
             "Predicted Label": test_predictions,
-            "Transformer Buy Price": build_buy_price_series(test_price_seq, test_predictions).values,
+            "Transformer Buy Price": build_buy_price_series(
+                test_price_seq,
+                test_predictions,
+                buy_labels=UP_LABELS,
+            ).values,
         }
     )
     csv_path = OUTPUT_DIR / "daily_transformer_predictions.csv"
     result_frame.to_csv(csv_path, index=False, encoding="utf-8-sig")
 
-    latest_all_scaled = scaler.transform(x_aligned)
+    latest_all_scaled = final_scaler.transform(x_aligned)
     if len(latest_all_scaled) < TIME_STEPS:
         raise ValueError(f"資料筆數不足，至少需要 {TIME_STEPS} 筆才能做序列預測")
     latest_seq = latest_all_scaled[-TIME_STEPS:]
     x_next = torch.tensor(latest_seq, dtype=torch.float32).unsqueeze(0).to(device)
+    next_probability_runs = []
     with torch.no_grad():
-        next_label = int(torch.argmax(model(x_next), dim=1).item())
-    next_direction = "漲" if next_label in (0, 1) else "跌"
+        for run in final_model_runs:
+            run["model"].eval()
+            next_probability_runs.append(
+                torch.softmax(run["model"](x_next), dim=1).cpu().numpy()[0]
+            )
+    next_label = int(np.mean(next_probability_runs, axis=0).argmax())
+    next_direction = "漲" if next_label in UP_LABELS else "跌"
 
     print("\n" + "=" * 60)
     print("預測下一日方向")
