@@ -1,4 +1,6 @@
+import argparse
 import math
+import pickle
 from pathlib import Path
 
 import matplotlib
@@ -25,9 +27,12 @@ from torch.utils.data import DataLoader, Dataset
 
 
 START = "2015-01-01"
-END = "2026-06-29"
+# yfinance 的 end 是「不包含」當天；用明天當 end 才能抓到今天已收盤資料。
+END = (pd.Timestamp.now(tz="Asia/Taipei").normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 CACHE_DIR = Path("cache")
 OUTPUT_DIR = Path("daily_transformer_outputs")
+CHECKPOINT_DIR = OUTPUT_DIR / "checkpoints"
+REFRESH_DATA = False
 
 TICKERS = [
     "0052.TW",
@@ -139,6 +144,9 @@ N_CLASSES = 2 if TARGET_MODE == "direction" else 4
 UP_LABELS = (1,) if TARGET_MODE == "direction" else (0, 1)
 CLASS_NAMES = ["Down", "Up"] if TARGET_MODE == "direction" else [str(i) for i in range(N_CLASSES)]
 SEEDS = [42, 7, 21]
+UPDATE_WINDOW = 504
+UPDATE_EPOCHS = 3
+UPDATE_LR = 1e-5
 
 
 def load_pickle_frame(path):
@@ -159,12 +167,21 @@ def full_cache_name_for_ticker(ticker):
 def load_or_fetch_yahoo_data(ticker, start, end):
     CACHE_DIR.mkdir(exist_ok=True)
     cache_file = CACHE_DIR / full_cache_name_for_ticker(ticker)
-    if cache_file.exists():
+    if cache_file.exists() and not REFRESH_DATA:
         print(f"從快取讀取 Yahoo 資料: {ticker}")
         return load_pickle_frame(cache_file)
 
-    print(f"下載 Yahoo 資料: {ticker}")
-    df = yf.download(ticker, start=start, end=end, progress=False, auto_adjust=True)
+    print(f"{'更新' if cache_file.exists() else '下載'} Yahoo 資料: {ticker}")
+    try:
+        df = yf.download(ticker, start=start, end=end, progress=False, auto_adjust=True)
+    except Exception:
+        if cache_file.exists():
+            print(f"Yahoo 下載失敗，退回舊快取: {ticker}")
+            return load_pickle_frame(cache_file)
+        raise
+    if df.empty and cache_file.exists():
+        print(f"Yahoo 未取得新資料，退回舊快取: {ticker}")
+        return load_pickle_frame(cache_file)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     market_df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
@@ -175,12 +192,18 @@ def load_or_fetch_yahoo_data(ticker, start, end):
 def load_or_fetch_fred(series_id, start, end):
     CACHE_DIR.mkdir(exist_ok=True)
     cache_file = CACHE_DIR / f"fred_{series_id}.pkl"
-    if cache_file.exists():
+    if cache_file.exists() and not REFRESH_DATA:
         print(f"從快取讀取 FRED 資料: {series_id}")
         return load_pickle_frame(cache_file)
 
-    print(f"下載 FRED 資料: {series_id}")
-    df = web.DataReader(series_id, "fred", start, end)
+    print(f"{'更新' if cache_file.exists() else '下載'} FRED 資料: {series_id}")
+    try:
+        df = web.DataReader(series_id, "fred", start, end)
+    except Exception:
+        if cache_file.exists():
+            print(f"FRED 未取得新資料，退回舊快取: {series_id}")
+            return load_pickle_frame(cache_file)
+        raise
     df.to_pickle(cache_file)
     return df
 
@@ -748,6 +771,102 @@ def train_transformer_fixed_epochs(
     }
 
 
+def checkpoint_path(seed):
+    return CHECKPOINT_DIR / f"transformer_seed_{seed}.pt"
+
+
+def scaler_path():
+    return CHECKPOINT_DIR / "scaler.pkl"
+
+
+def metadata_path():
+    return CHECKPOINT_DIR / "metadata.pkl"
+
+
+def save_training_state(model_runs, scaler, input_dim):
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    metadata = {
+        "target_mode": TARGET_MODE,
+        "n_classes": N_CLASSES,
+        "class_names": CLASS_NAMES,
+        "up_labels": UP_LABELS,
+        "feature_cols": FEATURE_COLS,
+        "time_steps": TIME_STEPS,
+        "input_dim": input_dim,
+        "seeds": [run["seed"] for run in model_runs],
+        "epochs": {run["seed"]: run.get("epochs") for run in model_runs},
+    }
+    with scaler_path().open("wb") as file:
+        pickle.dump(scaler, file)
+    with metadata_path().open("wb") as file:
+        pickle.dump(metadata, file)
+    for run in model_runs:
+        torch.save(run["model"].state_dict(), checkpoint_path(run["seed"]))
+    print(f"\n已保存模型與 scaler: {CHECKPOINT_DIR.resolve()}")
+
+
+def load_training_state(device):
+    if not scaler_path().exists() or not metadata_path().exists():
+        raise FileNotFoundError("找不到 checkpoint，請先執行 --mode train 完整訓練一次。")
+
+    with scaler_path().open("rb") as file:
+        scaler = pickle.load(file)
+    with metadata_path().open("rb") as file:
+        metadata = pickle.load(file)
+
+    if metadata["target_mode"] != TARGET_MODE:
+        raise ValueError(
+            f"checkpoint TARGET_MODE={metadata['target_mode']}，目前程式 TARGET_MODE={TARGET_MODE}，請一致後再執行。"
+        )
+    if metadata["feature_cols"] != FEATURE_COLS:
+        raise ValueError("checkpoint 的 FEATURE_COLS 與目前程式不一致，請先重新 --mode train。")
+    if metadata["time_steps"] != TIME_STEPS:
+        raise ValueError("checkpoint 的 TIME_STEPS 與目前程式不一致，請先重新 --mode train。")
+
+    model_runs = []
+    for seed in metadata["seeds"]:
+        path = checkpoint_path(seed)
+        if not path.exists():
+            raise FileNotFoundError(f"找不到模型權重: {path}")
+        model = TemporalTransformer(
+            input_dim=metadata["input_dim"],
+            d_model=D_MODEL,
+            nhead=NHEAD,
+            num_encoder_layers=NUM_ENCODER_LAYERS,
+            dim_feedforward=DIM_FEEDFORWARD,
+            dropout=DROPOUT,
+        ).to(device)
+        model.load_state_dict(torch.load(path, map_location=device))
+        model_runs.append({"seed": seed, "model": model, "epochs": metadata["epochs"].get(seed)})
+    return scaler, metadata, model_runs
+
+
+def fine_tune_model(model, seed, x_seq, y_seq, class_weights, device, epochs=UPDATE_EPOCHS):
+    set_seed(seed)
+    loader = make_loader(x_seq, y_seq, shuffle=True, seed=seed)
+    criterion = nn.CrossEntropyLoss(weight=class_weights.to(device), label_smoothing=0.02)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=UPDATE_LR, weight_decay=WEIGHT_DECAY)
+    losses = []
+    for epoch in range(epochs):
+        model.train()
+        running_loss = 0.0
+        running_count = 0
+        for inputs, labels in loader:
+            inputs, labels = inputs.to(device), labels.to(device).long()
+            optimizer.zero_grad()
+            loss = criterion(model(inputs), labels)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+            optimizer.step()
+            batch_size = labels.size(0)
+            running_loss += loss.item() * batch_size
+            running_count += batch_size
+        epoch_loss = running_loss / running_count
+        losses.append(epoch_loss)
+        print(f"Seed {seed} | Update Epoch [{epoch + 1}/{epochs}], Loss: {epoch_loss:.4f}")
+    return losses
+
+
 def train_and_evaluate_transformer(
     seed,
     x_train_seq,
@@ -858,9 +977,7 @@ def train_and_evaluate_transformer(
     }
 
 
-def main():
-    OUTPUT_DIR.mkdir(exist_ok=True)
-
+def prepare_aligned_data():
     data_daily, log_returns_cleaned, x_features, y_returns = build_features()
     label_df = build_labels(x_features, log_returns_cleaned)
 
@@ -876,6 +993,48 @@ def main():
     else:
         raise ValueError("TARGET_MODE must be 'direction' or 'class4'.")
     print(f"特徵與標籤對齊後，共計 {len(x_aligned)} 筆可用資料。")
+    return data_daily, x_features, x_aligned, y_aligned, y_returns
+
+
+def predict_latest_from_models(model_runs, scaler, x_features, device):
+    latest_data_date = pd.to_datetime(x_features.index[-1]).strftime("%Y-%m-%d")
+    latest_all_scaled = scaler.transform(x_features)
+    if len(latest_all_scaled) < TIME_STEPS:
+        raise ValueError(f"資料筆數不足，至少需要 {TIME_STEPS} 筆才能做序列預測")
+    latest_seq = latest_all_scaled[-TIME_STEPS:]
+    x_next = torch.tensor(latest_seq, dtype=torch.float32).unsqueeze(0).to(device)
+    next_probability_runs = []
+    with torch.no_grad():
+        for run in model_runs:
+            run["model"].eval()
+            next_probability_runs.append(
+                torch.softmax(run["model"](x_next), dim=1).cpu().numpy()[0]
+            )
+    next_probabilities = np.mean(next_probability_runs, axis=0)
+    next_label = int(next_probabilities.argmax())
+    next_direction = "漲" if next_label in UP_LABELS else "跌"
+    return latest_data_date, next_label, next_direction, next_probabilities
+
+
+def print_next_prediction(latest_data_date, next_label, next_direction, next_probabilities=None):
+    print("\n" + "=" * 60)
+    print("預測下一日方向")
+    print("=" * 60)
+    print(f"最新資料日期: {latest_data_date}")
+    print("預測目標日期: 最新資料的下一個交易日")
+    print(f"次日預測標籤: {next_label}")
+    print(f"次日方向    : {next_direction}")
+    if next_probabilities is not None:
+        prob_text = ", ".join(
+            f"{CLASS_NAMES[i]}={prob:.4f}" for i, prob in enumerate(next_probabilities)
+        )
+        print(f"預測機率    : {prob_text}")
+
+
+def run_train():
+    OUTPUT_DIR.mkdir(exist_ok=True)
+
+    data_daily, x_features, x_aligned, y_aligned, y_returns = prepare_aligned_data()
 
     x_train_val, x_test, y_train_val, y_test = train_test_split(
         x_aligned, y_aligned, test_size=TEST_SIZE, shuffle=False
@@ -969,7 +1128,12 @@ def main():
     acc = accuracy_score(test_actuals, test_predictions)
     f1_macro = f1_score(test_actuals, test_predictions, average="macro")
     f1_weighted = f1_score(test_actuals, test_predictions, average="weighted")
-    mse, sharpe = calc_mse_and_sharpe(test_actuals, test_predictions, test_returns_seq.values)
+    mse, sharpe = calc_mse_and_sharpe(
+        test_actuals,
+        test_predictions,
+        test_returns_seq.values,
+        long_labels=UP_LABELS,
+    )
 
     print("\n" + "=" * 60)
     print("Transformer 評估結果")
@@ -1013,6 +1177,8 @@ def main():
             "Actual Price": test_price_seq.iloc[: len(test_predictions)].values,
             "Actual Label": test_actuals,
             "Predicted Label": test_predictions,
+            "Actual Name": [CLASS_NAMES[label] for label in test_actuals],
+            "Predicted Name": [CLASS_NAMES[label] for label in test_predictions],
             "Transformer Buy Price": build_buy_price_series(
                 test_price_seq,
                 test_predictions,
@@ -1022,32 +1188,122 @@ def main():
     )
     csv_path = OUTPUT_DIR / "daily_transformer_predictions.csv"
     result_frame.to_csv(csv_path, index=False, encoding="utf-8-sig")
+    misclassified_frame = result_frame[
+        result_frame["Actual Label"] != result_frame["Predicted Label"]
+    ].copy()
+    misclassified_csv_path = OUTPUT_DIR / "daily_transformer_misclassified_dates.csv"
+    misclassified_frame.to_csv(misclassified_csv_path, index=False, encoding="utf-8-sig")
 
-    latest_all_scaled = final_scaler.transform(x_aligned)
-    if len(latest_all_scaled) < TIME_STEPS:
-        raise ValueError(f"資料筆數不足，至少需要 {TIME_STEPS} 筆才能做序列預測")
-    latest_seq = latest_all_scaled[-TIME_STEPS:]
-    x_next = torch.tensor(latest_seq, dtype=torch.float32).unsqueeze(0).to(device)
-    next_probability_runs = []
-    with torch.no_grad():
-        for run in final_model_runs:
-            run["model"].eval()
-            next_probability_runs.append(
-                torch.softmax(run["model"](x_next), dim=1).cpu().numpy()[0]
-            )
-    next_label = int(np.mean(next_probability_runs, axis=0).argmax())
-    next_direction = "漲" if next_label in UP_LABELS else "跌"
-
-    print("\n" + "=" * 60)
-    print("預測下一日方向")
-    print("=" * 60)
-    print(f"次日預測標籤: {next_label}")
-    print(f"次日方向    : {next_direction}")
+    save_training_state(final_model_runs, final_scaler, x_train_val_seq.shape[2])
+    latest_data_date, next_label, next_direction, next_probabilities = predict_latest_from_models(
+        final_model_runs,
+        final_scaler,
+        x_features,
+        device,
+    )
+    print_next_prediction(latest_data_date, next_label, next_direction, next_probabilities)
     print(f"\n已輸出 CSV: {csv_path.resolve()}")
     print(f"已輸出圖檔: {loss_path.resolve()}")
     print(f"已輸出圖檔: {cm_path.resolve()}")
     print(f"已輸出圖檔: {actual_pred_path.resolve()}")
     print(f"已輸出圖檔: {buy_signal_path.resolve()}")
+
+
+def run_predict():
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    _, x_features, _, _, _ = prepare_aligned_data()
+    scaler, metadata, model_runs = load_training_state(device)
+    latest_data_date, next_label, next_direction, next_probabilities = predict_latest_from_models(
+        model_runs,
+        scaler,
+        x_features,
+        device,
+    )
+    print(f"載入 checkpoint: {CHECKPOINT_DIR.resolve()}")
+    print(f"模型 seeds: {metadata['seeds']}")
+    print_next_prediction(latest_data_date, next_label, next_direction, next_probabilities)
+
+
+def run_update(update_epochs=UPDATE_EPOCHS, update_window=UPDATE_WINDOW):
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    _, x_features, x_aligned, y_aligned, _ = prepare_aligned_data()
+    scaler, metadata, model_runs = load_training_state(device)
+
+    x_scaled = scaler.transform(x_aligned)
+    x_seq, y_seq = create_sequences(x_scaled, y_aligned.values)
+    if len(x_seq) == 0:
+        raise ValueError("可訓練序列不足，無法增量更新。")
+
+    x_update = x_seq[-update_window:]
+    y_update = y_seq[-update_window:]
+    class_weights = compute_class_weights(y_update)
+    print(
+        f"使用最近 {len(x_update)} 筆序列做增量微調，"
+        f"epochs={update_epochs}, lr={UPDATE_LR}"
+    )
+    for run in model_runs:
+        fine_tune_model(
+            run["model"],
+            run["seed"],
+            x_update,
+            y_update,
+            class_weights,
+            device,
+            epochs=update_epochs,
+        )
+
+    save_training_state(model_runs, scaler, metadata["input_dim"])
+    latest_data_date, next_label, next_direction, next_probabilities = predict_latest_from_models(
+        model_runs,
+        scaler,
+        x_features,
+        device,
+    )
+    print_next_prediction(latest_data_date, next_label, next_direction, next_probabilities)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Daily Transformer training/update/predict workflow.")
+    parser.add_argument(
+        "--mode",
+        choices=["train", "update", "predict"],
+        default="train",
+        help="train: full retrain; update: incremental fine-tune from checkpoint; predict: checkpoint only.",
+    )
+    parser.add_argument(
+        "--update-epochs",
+        type=int,
+        default=UPDATE_EPOCHS,
+        help="Epochs used by --mode update.",
+    )
+    parser.add_argument(
+        "--update-window",
+        type=int,
+        default=UPDATE_WINDOW,
+        help="Number of latest labeled sequences used by --mode update.",
+    )
+    parser.add_argument(
+        "--refresh-data",
+        action="store_true",
+        help="Refresh Yahoo/FRED cache before training, updating, or predicting.",
+    )
+    return parser.parse_args()
+
+
+def main():
+    global REFRESH_DATA
+    args = parse_args()
+    REFRESH_DATA = args.refresh_data
+    if args.mode == "train":
+        run_train()
+    elif args.mode == "update":
+        run_update(update_epochs=args.update_epochs, update_window=args.update_window)
+    elif args.mode == "predict":
+        run_predict()
+    else:
+        raise ValueError(f"Unknown mode: {args.mode}")
 
 
 if __name__ == "__main__":
